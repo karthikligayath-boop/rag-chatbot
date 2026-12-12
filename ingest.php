@@ -1,5 +1,7 @@
-<?php
+﻿<?php
 header('Content-Type: application/json');
+
+require_once __DIR__ . '/config.php';
 
 $autoloadPath = __DIR__ . '/vendor/autoload.php';
 if (file_exists($autoloadPath)) {
@@ -9,13 +11,14 @@ if (file_exists($autoloadPath)) {
 use Smalot\PdfParser\Parser;
 
 function getEmbedding($text) {
-    $ch = curl_init('http://localhost:11434/api/embed');
+    $url = getOllamaHost() . '/api/embed';
+    $ch = curl_init($url);
     curl_setopt_array($ch, [
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_POST => true,
-        CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+        CURLOPT_HTTPHEADER => getOllamaHeaders(),
         CURLOPT_POSTFIELDS => json_encode([
-            'model' => 'nomic-embed-text',
+            'model' => getEmbedModel(),
             'input' => $text
         ])
     ]);

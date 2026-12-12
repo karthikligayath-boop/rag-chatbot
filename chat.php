@@ -1,10 +1,12 @@
-<?php
+﻿<?php
 @ini_set('output_buffering', 'off');
 @ini_set('zlib.output_compression', '0');
 while (ob_get_level() > 0) {
     ob_end_flush();
 }
 ob_implicit_flush(true);
+
+require_once __DIR__ . '/config.php';
 
 $rawInput = file_get_contents('php://input');
 $input = json_decode($rawInput, true) ?: [];
@@ -21,13 +23,14 @@ if (!$question || !file_exists(__DIR__ . '/vectors.json')) {
 }
 
 function getEmbedding($text) {
-    $ch = curl_init('http://localhost:11434/api/embed');
+    $url = getOllamaHost() . '/api/embed';
+    $ch = curl_init($url);
     curl_setopt_array($ch, [
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_POST => true,
-        CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+        CURLOPT_HTTPHEADER => getOllamaHeaders(),
         CURLOPT_POSTFIELDS => json_encode([
-            'model' => 'nomic-embed-text',
+            'model' => getEmbedModel(),
             'input' => $text
         ])
     ]);
@@ -53,10 +56,8 @@ function cosineSimilarity($vecA, $vecB) {
     return ($normA == 0 || $normB == 0) ? 0 : $dot / (sqrt($normA) * sqrt($normB));
 }
 
-// 1. Embed the user's question
 $qVector = getEmbedding($question);
 
-// 2. Score all stored chunks and sort highest similarity first
 $store = json_decode(file_get_contents(__DIR__ . '/vectors.json'), true) ?: [];
 foreach ($store as &$item) {
     $item['score'] = cosineSimilarity($qVector, $item['vector'] ?? []);
@@ -64,7 +65,6 @@ foreach ($store as &$item) {
 unset($item);
 usort($store, fn($a, $b) => $b['score'] <=> $a['score']);
 
-// 3. Pick top 3 chunks as context
 $topChunks = array_slice($store, 0, 3);
 $context = "";
 $sources = [];
@@ -76,23 +76,21 @@ foreach ($topChunks as $chunk) {
 }
 $sourceLabel = !empty($sources) ? implode(', ', array_unique($sources)) : 'None';
 
-// Start streaming response headers
 header('Content-Type: application/x-ndjson; charset=utf-8');
 header('Cache-Control: no-cache, no-store, must-revalidate');
 header('X-Accel-Buffering: no');
 
-// Send matched sources immediately
 echo json_encode(['sources' => $sourceLabel]) . "\n";
 flush();
 
-// 4. Stream answer from Llama 3.2
 $lineBuffer = '';
-$ch = curl_init('http://localhost:11434/api/chat');
+$url = getOllamaHost() . '/api/chat';
+$ch = curl_init($url);
 curl_setopt_array($ch, [
     CURLOPT_POST => true,
-    CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+    CURLOPT_HTTPHEADER => getOllamaHeaders(),
     CURLOPT_POSTFIELDS => json_encode([
-        'model' => 'llama3.2',
+        'model' => getChatModel(),
         'stream' => true,
         'messages' => [
             [
@@ -147,7 +145,7 @@ curl_close($ch);
 
 if ($ok === false || $curlErr !== '') {
     echo json_encode([
-        'error' => 'Error contacting Ollama: ' . ($curlErr ?: 'Connection failed'),
+        'error' => 'Error contacting LLM service: ' . ($curlErr ?: 'Connection failed'),
         'done' => true
     ]) . "\n";
     flush();
