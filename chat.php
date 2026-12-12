@@ -1,4 +1,6 @@
-﻿<?php
+<?php
+declare(strict_types=1);
+@ini_set('display_errors', '0');
 @ini_set('output_buffering', 'off');
 @ini_set('zlib.output_compression', '0');
 while (ob_get_level() > 0) {
@@ -8,223 +10,172 @@ ob_implicit_flush(true);
 
 require_once __DIR__ . '/config.php';
 
-function buildOllamaEndpoint(string $path): string {
-    $host = rtrim(getOllamaHost(), '/');
-    $cleanPath = '/' . ltrim($path, '/');
-    if (str_ends_with($host, '/api') && str_starts_with($cleanPath, '/api/')) {
-        $cleanPath = substr($cleanPath, 4);
-    }
-    return $host . $cleanPath;
-}
-
 header('Content-Type: application/x-ndjson; charset=utf-8');
 header('Cache-Control: no-cache, no-store, must-revalidate');
 header('X-Accel-Buffering: no');
 
-$rawInput = file_get_contents('php://input');
-$input = json_decode($rawInput, true) ?: [];
-$question = trim((string)($input['question'] ?? ''));
-
-$vectorsPath = __DIR__ . '/vectors.json';
-if ($question === '' || !file_exists($vectorsPath)) {
-    echo json_encode([
-        'sources' => 'None',
-        'token' => 'Please index your documents first.',
-        'done' => true
-    ]) . "\n";
+function emitLine(array $payload): void
+{
+    echo json_encode($payload, JSON_UNESCAPED_UNICODE) . "\n";
     flush();
-    exit;
 }
 
-function getQueryEmbedding(string $text): array {
-    $url = buildOllamaEndpoint('/api/embed');
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_POST => true,
-        CURLOPT_TIMEOUT => 60,
-        CURLOPT_HTTPHEADER => getOllamaHeaders(),
-        CURLOPT_POSTFIELDS => json_encode([
-            'model' => getEmbedModel(),
-            'input' => $text
-        ])
-    ]);
-    $raw = curl_exec($ch);
-    $curlErr = curl_error($ch);
-    $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    if ($raw === false || $curlErr !== '') {
-        return ['ok' => false, 'error' => 'Embedding request failed: ' . ($curlErr ?: 'Connection error'), 'vector' => []];
+function cosineSimilarity(array $a, array $b): float
+{
+    if (count($a) !== count($b) || $a === [] || $b === []) {
+        return 0.0;
     }
-
-    $decoded = json_decode($raw, true);
-    if ($httpCode < 200 || $httpCode >= 300) {
-        $apiErr = $decoded['error'] ?? ("HTTP {$httpCode} from embed endpoint");
-        return ['ok' => false, 'error' => $apiErr, 'vector' => []];
+    $dot = $normA = $normB = 0.0;
+    foreach ($a as $i => $value) {
+        $x = (float) $value;
+        $y = (float) $b[$i];
+        $dot += $x * $y;
+        $normA += $x * $x;
+        $normB += $y * $y;
     }
-
-    $vec = $decoded['embeddings'][0] ?? ($decoded['embedding'] ?? []);
-    if (!is_array($vec) || empty($vec)) {
-        return ['ok' => false, 'error' => 'Empty query embedding returned.', 'vector' => []];
-    }
-
-    return ['ok' => true, 'error' => '', 'vector' => $vec];
-}
-
-function cosineSimilarity(array $vecA, array $vecB): float {
-    $dot = 0.0;
-    $normA = 0.0;
-    $normB = 0.0;
-    $len = min(count($vecA), count($vecB));
-    for ($i = 0; $i < $len; $i++) {
-        $dot += (float)$vecA[$i] * (float)$vecB[$i];
-        $normA += (float)$vecA[$i] * (float)$vecA[$i];
-        $normB += (float)$vecB[$i] * (float)$vecB[$i];
-    }
-    if ($normA == 0.0 || $normB == 0.0) {
+    if ($normA <= 0.0 || $normB <= 0.0) {
         return 0.0;
     }
     return $dot / (sqrt($normA) * sqrt($normB));
 }
 
-$qEmbed = getQueryEmbedding($question);
-if (!$qEmbed['ok']) {
-    echo json_encode([
-        'sources' => 'None',
-        'error' => $qEmbed['error'],
-        'done' => true
-    ]) . "\n";
-    flush();
+$input = json_decode((string) file_get_contents('php://input'), true) ?: [];
+$question = trim((string) ($input['question'] ?? ''));
+
+if ($question === '') {
+    emitLine(['error' => 'Please enter a question.', 'done' => true]);
     exit;
 }
 
-$store = json_decode((string)file_get_contents($vectorsPath), true);
-if (!is_array($store) || empty($store)) {
-    echo json_encode([
-        'sources' => 'None',
-        'token' => 'No indexed chunks found. Please upload or re-index documents.',
-        'done' => true
-    ]) . "\n";
-    flush();
+$configError = getOllamaConfigError();
+if ($configError !== null) {
+    emitLine(['error' => $configError, 'done' => true]);
+    exit;
+}
+
+try {
+    $vectorsPath = getVectorsPath();
+} catch (Throwable $e) {
+    emitLine(['error' => $e->getMessage(), 'done' => true]);
+    exit;
+}
+
+if (!is_file($vectorsPath)) {
+    emitLine(['error' => 'No indexed documents found. Upload a document first.', 'done' => true]);
+    exit;
+}
+
+$queryEmbedding = getEmbedding($question);
+if (!$queryEmbedding['ok']) {
+    emitLine(['error' => 'Query embedding failed: ' . $queryEmbedding['error'], 'done' => true]);
+    exit;
+}
+
+$store = json_decode((string) file_get_contents($vectorsPath), true);
+if (!is_array($store) || $store === []) {
+    emitLine(['error' => 'The vector store is empty. Upload or re-index your documents.', 'done' => true]);
     exit;
 }
 
 foreach ($store as &$item) {
-    $item['score'] = cosineSimilarity($qEmbed['vector'], is_array($item['vector'] ?? null) ? $item['vector'] : []);
+    $item['score'] = cosineSimilarity(
+        $queryEmbedding['vector'],
+        is_array($item['vector'] ?? null) ? $item['vector'] : []
+    );
 }
 unset($item);
 
-usort($store, static fn($a, $b) => ($b['score'] ?? 0.0) <=> ($a['score'] ?? 0.0));
-
-$topChunks = array_slice($store, 0, 3);
+usort($store, static fn($left, $right) => ($right['score'] ?? 0.0) <=> ($left['score'] ?? 0.0));
+$topChunks = array_slice($store, 0, 4);
 $context = '';
 $sources = [];
+
 foreach ($topChunks as $chunk) {
-    $context .= "---\n" . ($chunk['text'] ?? '') . "\n";
+    $context .= "\n---\n" . (string) ($chunk['text'] ?? '') . "\n";
     if (!empty($chunk['source'])) {
-        $sources[] = (string)$chunk['source'];
+        $sources[] = (string) $chunk['source'];
     }
 }
-$sourceLabel = !empty($sources) ? implode(', ', array_unique($sources)) : 'None';
+emitLine(['sources' => $sources ? implode(', ', array_unique($sources)) : 'None']);
 
-echo json_encode(['sources' => $sourceLabel]) . "\n";
-flush();
-
-$lineBuffer = '';
-$streamFinished = false;
-$chatHttpCode = 0;
-$url = buildOllamaEndpoint('/api/chat');
+$url = getOllamaApiUrl('chat');
+$payload = [
+    'model' => getChatModel(),
+    'stream' => true,
+    'messages' => [
+        [
+            'role' => 'system',
+            'content' => 'Answer only using the supplied document context. If the answer is not in the context, say: "I cannot find that in your documents."',
+        ],
+        [
+            'role' => 'user',
+            'content' => "Document context:\n{$context}\nQuestion: {$question}",
+        ],
+    ],
+];
 
 $ch = curl_init($url);
+$buffer = '';
+$finished = false;
+$httpStatus = 0;
+
 curl_setopt_array($ch, [
     CURLOPT_POST => true,
-    CURLOPT_TIMEOUT => 120,
+    CURLOPT_RETURNTRANSFER => false,
+    CURLOPT_CONNECTTIMEOUT => 15,
+    CURLOPT_TIMEOUT => 180,
     CURLOPT_HTTPHEADER => getOllamaHeaders(),
-    CURLOPT_POSTFIELDS => json_encode([
-        'model' => getChatModel(),
-        'stream' => true,
-        'messages' => [
-            [
-                'role' => 'system',
-                'content' => 'Answer the user question ONLY using the provided context. If the answer is not in the context, say "I cannot find that in your documents."'
-            ],
-            [
-                'role' => 'user',
-                'content' => "Context:\n$context\nQuestion: $question"
-            ]
-        ]
-    ]),
-    CURLOPT_WRITEFUNCTION => function ($ch, $data) use (&$lineBuffer, &$streamFinished, &$chatHttpCode) {
-        $chatHttpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $lineBuffer .= $data;
+    CURLOPT_POSTFIELDS => json_encode($payload, JSON_UNESCAPED_UNICODE),
+    CURLOPT_WRITEFUNCTION => function ($handle, string $data) use (&$buffer, &$finished, &$httpStatus): int {
+        $httpStatus = (int) curl_getinfo($handle, CURLINFO_HTTP_CODE);
+        $buffer .= $data;
 
-        while (($pos = strpos($lineBuffer, "\n")) !== false) {
-            $line = trim(substr($lineBuffer, 0, $pos));
-            $lineBuffer = substr($lineBuffer, $pos + 1);
-
-            if ($line === '' || $streamFinished) {
+        while (($newline = strpos($buffer, "\n")) !== false) {
+            $line = trim(substr($buffer, 0, $newline));
+            $buffer = substr($buffer, $newline + 1);
+            if ($line === '' || $finished) {
                 continue;
             }
 
-            $chunk = json_decode($line, true);
-            if (!is_array($chunk)) {
-                if ($chatHttpCode >= 400) {
-                    $streamFinished = true;
-                    echo json_encode(['error' => "Ollama chat error (HTTP {$chatHttpCode}): {$line}", 'done' => true]) . "\n";
-                    flush();
-                }
+            $part = json_decode($line, true);
+            if (!is_array($part)) {
+                $finished = true;
+                emitLine(['error' => 'Ollama returned a non-JSON response (HTTP ' . $httpStatus . '). Check the API key, model, and endpoint.', 'done' => true]);
                 continue;
             }
 
-            if (!empty($chunk['error'])) {
-                $streamFinished = true;
-                echo json_encode(['error' => $chunk['error'], 'done' => true]) . "\n";
-                flush();
+            if (!empty($part['error'])) {
+                $finished = true;
+                emitLine(['error' => (string) $part['error'], 'done' => true]);
                 continue;
             }
 
-            $token = $chunk['message']['content'] ?? '';
-            $isDone = !empty($chunk['done']);
-
-            if ($token !== '' || $isDone) {
-                if ($isDone) {
-                    $streamFinished = true;
-                }
-                echo json_encode([
-                    'token' => $token,
-                    'done' => $isDone
-                ]) . "\n";
-                flush();
+            $token = (string) ($part['message']['content'] ?? '');
+            $done = !empty($part['done']);
+            if ($token !== '' || $done) {
+                emitLine(['token' => $token, 'done' => $done]);
+            }
+            if ($done) {
+                $finished = true;
             }
         }
         return strlen($data);
-    }
+    },
 ]);
 
-$ok = curl_exec($ch);
-$curlErr = curl_error($ch);
-$chatHttpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+$result = curl_exec($ch);
+$curlError = curl_error($ch);
+$httpStatus = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
 curl_close($ch);
 
-if ($ok === false || $curlErr !== '') {
-    if (!$streamFinished) {
-        echo json_encode([
-            'error' => 'Error contacting LLM service: ' . ($curlErr ?: 'Connection failed'),
-            'done' => true
-        ]) . "\n";
-        flush();
+if (!$finished) {
+    if ($result === false || $curlError !== '') {
+        emitLine(['error' => 'Ollama chat request failed: ' . ($curlError ?: 'connection error'), 'done' => true]);
+    } elseif ($httpStatus === 401 || $httpStatus === 403) {
+        emitLine(['error' => 'Ollama rejected authentication (HTTP ' . $httpStatus . '). Verify OLLAMA_API_KEY in Render.', 'done' => true]);
+    } elseif ($httpStatus >= 400) {
+        emitLine(['error' => 'Ollama chat endpoint returned HTTP ' . $httpStatus . '. Check OLLAMA_CHAT_MODEL and API access.', 'done' => true]);
+    } else {
+        emitLine(['token' => '', 'done' => true]);
     }
-} elseif ($chatHttpCode >= 400 && !$streamFinished) {
-    echo json_encode([
-        'error' => "Ollama chat endpoint returned HTTP {$chatHttpCode}.",
-        'done' => true
-    ]) . "\n";
-    flush();
-} elseif (!$streamFinished) {
-    echo json_encode([
-        'token' => '',
-        'done' => true
-    ]) . "\n";
-    flush();
 }

@@ -1,5 +1,6 @@
-﻿vendor/
-vectors.json
-docs/*
-!docs/.gitkeep
+/vendor/
+/storage/
+/vectors.json
+/docs/*
+!/docs/.gitkeep
 .env

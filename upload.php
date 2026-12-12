@@ -1,155 +1,92 @@
-﻿<?php
+<?php
+declare(strict_types=1);
 ob_start();
 header('Content-Type: application/json; charset=utf-8');
 
 require_once __DIR__ . '/config.php';
-require_once __DIR__ . '/vendor/autoload.php';
 
-use Smalot\PdfParser\Parser;
-
-function respondJson(array $payload, int $statusCode = 200): void {
-    http_response_code($statusCode);
+function respondJson(array $payload, int $status = 200): never
+{
+    http_response_code($status);
     if (ob_get_length() !== false) {
         ob_clean();
     }
-    echo json_encode($payload);
+    echo json_encode($payload, JSON_UNESCAPED_UNICODE);
     exit;
 }
 
-function buildEmbedUrl(): string {
-    $host = rtrim((string)getOllamaHost(), '/');
-    if (str_ends_with($host, '/api')) {
-        return $host . '/embed';
-    }
-    return $host . '/api/embed';
-}
+try {
+    $docsDir = getDocsDir();
+    $vectorsFile = getVectorsPath();
 
-function getEmbedding(string $text): array {
-    $url = buildEmbedUrl();
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_POST => true,
-        CURLOPT_TIMEOUT => 60,
-        CURLOPT_HTTPHEADER => getOllamaHeaders(),
-        CURLOPT_POSTFIELDS => json_encode([
-            'model' => getEmbedModel(),
-            'input' => $text
-        ])
-    ]);
-    $raw = curl_exec($ch);
-    $curlErr = curl_error($ch);
-    $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    if ($raw === false || $curlErr !== '') {
-        return ['ok' => false, 'error' => 'cURL error: ' . $curlErr, 'vector' => []];
+    if (!isset($_FILES['doc']) || !is_array($_FILES['doc']) ||
+        ($_FILES['doc']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+        respondJson(['error' => 'Please choose a valid .txt or .pdf file.'], 400);
     }
 
-    $response = json_decode($raw, true);
-    if ($httpCode < 200 || $httpCode >= 300) {
-        $apiErr = $response['error'] ?? ("HTTP {$httpCode} from Ollama embed endpoint");
-        return ['ok' => false, 'error' => $apiErr, 'vector' => []];
+    $originalName = basename((string) $_FILES['doc']['name']);
+    $safeName = preg_replace('/[^A-Za-z0-9._-]/', '_', $originalName) ?: 'document';
+    $extension = strtolower(pathinfo($safeName, PATHINFO_EXTENSION));
+
+    if (!in_array($extension, ['txt', 'pdf'], true)) {
+        respondJson(['error' => 'Only .txt and .pdf files are allowed.'], 400);
     }
 
-    $vec = $response['embeddings'][0] ?? ($response['embedding'] ?? []);
-    if (!is_array($vec) || empty($vec)) {
-        return ['ok' => false, 'error' => 'Empty embedding returned by model', 'vector' => []];
+    $targetPath = $docsDir . DIRECTORY_SEPARATOR . $safeName;
+    if (!move_uploaded_file($_FILES['doc']['tmp_name'], $targetPath)) {
+        respondJson(['error' => 'Could not save the uploaded file. Check the Render disk mount and write permissions.'], 500);
     }
 
-    return ['ok' => true, 'error' => '', 'vector' => $vec];
-}
-
-$docsDir = __DIR__ . '/docs';
-$vectorsFile = __DIR__ . '/vectors.json';
-
-if (!is_dir($docsDir) && !mkdir($docsDir, 0775, true) && !is_dir($docsDir)) {
-    respondJson(['error' => 'Failed to create docs/ directory.'], 500);
-}
-
-if (!isset($_FILES['doc']) || !is_array($_FILES['doc']) || ($_FILES['doc']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
-    respondJson(['error' => 'Please choose a valid .txt or .pdf file.'], 400);
-}
-
-$originalName = basename((string)$_FILES['doc']['name']);
-$safeName = preg_replace('/[^A-Za-z0-9._-]/', '_', $originalName);
-$ext = strtolower(pathinfo($safeName, PATHINFO_EXTENSION));
-
-if (!in_array($ext, ['txt', 'pdf'], true)) {
-    respondJson(['error' => 'Only .txt and .pdf files are allowed.'], 400);
-}
-
-$targetPath = $docsDir . '/' . $safeName;
-if (!move_uploaded_file($_FILES['doc']['tmp_name'], $targetPath)) {
-    respondJson(['error' => 'Failed to save uploaded file into docs/.'], 500);
-}
-
-if ($ext === 'txt') {
-    $rawText = (string)file_get_contents($targetPath);
-    $content = trim((string)preg_replace('/\s+/', ' ', $rawText));
-} else {
     try {
-        $parser = new Parser();
-        $pdf = $parser->parseFile($targetPath);
-        $content = trim((string)preg_replace('/\s+/', ' ', (string)$pdf->getText()));
-    } catch (\Throwable $e) {
-        respondJson(['error' => 'PDF parse failed: ' . $e->getMessage()], 500);
-    }
-}
-
-if ($content === '') {
-    respondJson(['error' => "No extractable text found in {$safeName}."], 400);
-}
-
-$vectorStore = [];
-if (file_exists($vectorsFile)) {
-    $decoded = json_decode((string)file_get_contents($vectorsFile), true);
-    if (is_array($decoded)) {
-        $vectorStore = array_values(array_filter(
-            $decoded,
-            static fn($entry) => ($entry['source'] ?? '') !== $safeName
-        ));
-    }
-}
-
-$chunkSize = 500;
-$overlap = 100;
-$step = max(1, $chunkSize - $overlap);
-$len = strlen($content);
-$added = 0;
-$lastEmbedError = '';
-
-for ($i = 0; $i < $len; $i += $step) {
-    $chunk = trim(substr($content, $i, $chunkSize));
-    if ($chunk === '') {
-        continue;
+        $content = extractDocumentText($targetPath, $extension);
+    } catch (Throwable $e) {
+        respondJson(['error' => 'Could not read the document: ' . $e->getMessage()], 500);
     }
 
-    $res = getEmbedding($chunk);
-    if ($res['ok'] && !empty($res['vector'])) {
-        $vectorStore[] = [
+    if ($content === '') {
+        respondJson(['error' => "No extractable text found in {$safeName}."], 400);
+    }
+
+    $existing = [];
+    if (is_file($vectorsFile)) {
+        $decoded = json_decode((string) file_get_contents($vectorsFile), true);
+        if (is_array($decoded)) {
+            $existing = array_values(array_filter(
+                $decoded,
+                static fn($entry) => ($entry['source'] ?? '') !== $safeName
+            ));
+        }
+    }
+
+    $newEntries = [];
+    foreach (splitIntoChunks($content) as $chunk) {
+        $embedding = getEmbedding($chunk);
+        if (!$embedding['ok']) {
+            respondJson([
+                'error' => 'The file was uploaded, but indexing stopped: ' . $embedding['error'],
+                'hint' => 'Check OLLAMA_API_KEY, OLLAMA_HOST, and OLLAMA_EMBED_MODEL in Render.',
+            ], 502);
+        }
+        $newEntries[] = [
             'source' => $safeName,
             'text' => $chunk,
-            'vector' => $res['vector']
+            'vector' => $embedding['vector'],
         ];
-        $added++;
-    } else {
-        $lastEmbedError = $res['error'];
     }
-}
 
-if ($added === 0) {
-    $msg = $lastEmbedError !== ''
-        ? "Uploaded {$safeName}, but indexed 0 chunks ({$lastEmbedError})."
-        : "Uploaded {$safeName}, but indexed 0 chunks.";
-    respondJson(['error' => $msg], 500);
-}
+    if ($newEntries === []) {
+        respondJson(['error' => 'No usable text chunks were created from this document.'], 400);
+    }
 
-if (file_put_contents($vectorsFile, json_encode($vectorStore)) === false) {
-    respondJson(['error' => 'Failed to write vectors.json.'], 500);
-}
+    $json = json_encode(array_merge($existing, $newEntries), JSON_UNESCAPED_UNICODE);
+    if ($json === false || file_put_contents($vectorsFile, $json, LOCK_EX) === false) {
+        respondJson(['error' => 'Could not write vectors.json. Check APP_STORAGE_DIR permissions and persistent disk configuration.'], 500);
+    }
 
-respondJson([
-    'message' => "Uploaded {$safeName} and indexed {$added} chunks.",
-    'chunks' => $added
-]);
+    respondJson([
+        'message' => "Uploaded {$safeName} and indexed " . count($newEntries) . ' chunks.',
+        'chunks' => count($newEntries),
+    ]);
+} catch (Throwable $e) {
+    respondJson(['error' => $e->getMessage()], 500);
+}
