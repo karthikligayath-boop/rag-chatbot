@@ -548,7 +548,6 @@
       input.value = '';
       sendBtn.disabled = true;
 
-      // User message bubble
       const userRow = document.createElement('div');
       userRow.className = 'msg-row user';
       userRow.innerHTML = `
@@ -557,7 +556,6 @@
       `;
       chatbox.appendChild(userRow);
 
-      // Bot message container with live typing indicator first
       const botRow = document.createElement('div');
       botRow.className = 'msg-row bot';
       botRow.innerHTML = `
@@ -571,6 +569,39 @@
       let fullReply = '';
       let firstTokenReceived = false;
       let sourceText = '';
+      let streamError = '';
+
+      function handleLine(rawLine) {
+        const line = rawLine.trim();
+        if (!line) return;
+
+        let payload;
+        try {
+          payload = JSON.parse(line);
+        } catch (parseErr) {
+          streamError = `Invalid stream line: ${line}`;
+          return;
+        }
+
+        if (payload.sources && !sourceText) {
+          sourceText = payload.sources;
+        }
+
+        if (payload.error) {
+          streamError = payload.error;
+          return;
+        }
+
+        if (typeof payload.token === 'string' && payload.token.length > 0) {
+          if (!firstTokenReceived) {
+            bubbleEl.textContent = '';
+            firstTokenReceived = true;
+          }
+          fullReply += payload.token;
+          bubbleEl.textContent = fullReply;
+          chatbox.scrollTop = chatbox.scrollHeight;
+        }
+      }
 
       try {
         const res = await fetch('chat.php', {
@@ -596,43 +627,17 @@
           buffer = lines.pop() ?? '';
 
           for (const rawLine of lines) {
-            const line = rawLine.trim();
-            if (!line) continue;
-
-            const payload = JSON.parse(line);
-
-            if (payload.sources && !sourceText) {
-              sourceText = payload.sources;
-            }
-
-            if (payload.error) {
-              bubbleEl.textContent = payload.error;
-              continue;
-            }
-
-            if (typeof payload.token === 'string' && payload.token.length > 0) {
-              if (!firstTokenReceived) {
-                bubbleEl.textContent = '';
-                firstTokenReceived = true;
-              }
-              fullReply += payload.token;
-              bubbleEl.textContent = fullReply;
-              chatbox.scrollTop = chatbox.scrollHeight;
-            }
+            handleLine(rawLine);
           }
         }
 
         if (buffer.trim()) {
-          const payload = JSON.parse(buffer.trim());
-          if (payload.sources && !sourceText) sourceText = payload.sources;
-          if (payload.token) {
-            if (!firstTokenReceived) bubbleEl.textContent = '';
-            fullReply += payload.token;
-            bubbleEl.textContent = fullReply;
-          }
+          handleLine(buffer);
         }
 
-        if (!firstTokenReceived && !bubbleEl.textContent) {
+        if (streamError) {
+          bubbleEl.textContent = streamError;
+        } else if (!firstTokenReceived && !bubbleEl.textContent) {
           bubbleEl.textContent = 'No response received from Ollama.';
         }
 
@@ -643,7 +648,7 @@
           botRow.appendChild(badge);
         }
       } catch (err) {
-        bubbleEl.textContent = 'Error streaming from chat.php or Ollama. Check that Apache and Ollama are running.';
+        bubbleEl.textContent = `Chat request failed: ${err && err.message ? err.message : String(err)}`;
       } finally {
         sendBtn.disabled = false;
         input.focus();
